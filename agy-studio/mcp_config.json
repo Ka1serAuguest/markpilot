@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "studio": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/mcp-server.mjs",
+        "--plugin-root=${PLUGIN_ROOT}",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

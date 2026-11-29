@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="52%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="56" y1="52" x2="204" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+    <linearGradient id="officeGrad" x1="140" y1="136" x2="208" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <!-- 11% margin baked in (28..228 on 256x256) -->
+  <rect x="28" y="28" width="200" height="200" rx="44" fill="url(#bgGrad)" stroke="url(#accentGrad)" stroke-width="6"/>
+  <!-- Stylized M + Sigma / Pen nib for MarkPilot Markdown & Math -->
+  <path d="M68 172V86L104 132L140 86V172" stroke="#F8FAFC" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- AI Spark / Co-editing cursor star -->
+  <path d="M180 68L185.5 84.5L202 90L185.5 95.5L180 112L174.5 95.5L158 90L174.5 84.5L180 68Z" fill="#38BDF8"/>
+  <!-- Office & Media multi-pane badge -->
+  <rect x="150" y="134" width="46" height="42" rx="10" fill="url(#officeGrad)"/>
+  <path d="M164 146L182 155L164 164V146Z" fill="#064E3B"/>
+</svg>

@@ -1,0 +1,7 @@
+node_modules/
+vendor/
+.studio-data/
+.test-tmp/
+*.tsbuildinfo
+.DS_Store
+._*

@@ -1,0 +1,17 @@
+{
+  "name": "markpilot-studio",
+  "displayName": "MarkPilot Studio",
+  "version": "1.0.0",
+  "description": "All-in-one Human + AI Co-Editing Studio for Antigravity: untouched MarkPilot CM6 Markdown/LaTeX/Mermaid kernel, multi-language Code & Diff workbench, built-in Office suite (Excel, Word, PPT), and Pro Streaming Video player.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Ka1serAuguest (forked from ltmroberthk915/markpilot)",
+    "url": "https://github.com/Ka1serAuguest/markpilot"
+  },
+  "repository": "https://github.com/Ka1serAuguest/markpilot",
+  "suggestedPrompts": [
+    "在 MarkPilot Studio 侧边栏打开当前工作区的 Markdown 或 Office 文档一起编辑",
+    "新建一份带公式汇总表的 Excel 财务模型并在右侧工作台打开",
+    "帮我生成一套 5 页项目汇报 PPT 并在 Studio 画布中实时预览调整"
+  ]
+}
