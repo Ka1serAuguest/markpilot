@@ -10,7 +10,8 @@
     "build": "node scripts/build.mjs",
     "demo": "node scripts/generate-demo-workspace.mjs",
     "install:agy": "node scripts/install-plugin.mjs",
-    "test": "node tests/run-all.mjs"
+    "test": "node tests/run-all.mjs",
+    "test:backend": "node tests/backend-suite.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.6",

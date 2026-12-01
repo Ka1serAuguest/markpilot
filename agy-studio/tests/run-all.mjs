@@ -4,7 +4,7 @@
  *
  * Covers:
  *   1. Untouched MarkPilot CM6 Kernel SHA-256 verification (124 files vs core.json)
- *   2. MCP stdio JSON-RPC protocol & all 14 tools (< 1 MiB result cap, ui:// CSP, empty-arg launch)
+ *   2. MCP stdio JSON-RPC protocol & all 20 tools (< 1 MiB result cap, ui:// CSP, empty-arg launch)
  *   3. Office OpenXML (.xlsx / .docx / .pptx) round-trip fidelity, LiveDocuments collaborative room, & 1-click Diff rollback
  *   4. Real Chromium/Edge Playwright E2E across all 6 editors, Mermaid lazy render, A4 PDF export,
  *      HTTP 206 video Range streaming, 1-click video frame capture into Markdown, sandbox-safe prompt modal,
@@ -82,9 +82,9 @@ async function main() {
     logPass('Generated isolated E2E showcase workspace', '6 document/media categories');
 
     // ─────────────────────────────────────────────────────────────────────────
-    // 2. MCP Stdio JSON-RPC Protocol & All 14 Tools Verification
+    // 2. MCP Stdio JSON-RPC Protocol & All 20 Tools Verification
     // ─────────────────────────────────────────────────────────────────────────
-    console.log('\n[2/4] Verifying MCP stdio JSON-RPC server, ui:// resource, and all 14 tools...');
+    console.log('\n[2/4] Verifying MCP stdio JSON-RPC server, ui:// resource, and all 20 tools...');
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [
@@ -114,11 +114,11 @@ async function main() {
       logPass('ui://markpilot-studio/app.html resource & CSP verified', `${(Buffer.byteLength(htmlText, 'utf8') / 1024).toFixed(1)} KB`);
 
       const toolsList = await client.listTools();
-      assert.equal(toolsList.tools.length, 15, 'Expected all 15 registered Studio tools');
+      assert.equal(toolsList.tools.length, 20, 'Expected all 20 registered Studio tools');
       const openTool = toolsList.tools.find((t) => t.name === 'studio_open');
       assert.ok(!openTool.inputSchema.required || openTool.inputSchema.required.length === 0, 'studio_open must accept {}');
       assert.equal(openTool._meta?.['com.google.antigravity/ui']?.entrypoints?.length, 2, 'studio_open must expose aux_pane & global entrypoints');
-      logPass('All 15 MCP tools & Antigravity dual entrypoints verified');
+      logPass('All 20 MCP tools & Antigravity dual entrypoints verified');
 
       const callChecked = async (name, args = {}) => {
         const result = await client.callTool({ name, arguments: args });

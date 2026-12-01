@@ -3,6 +3,8 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { makeRevision, normalizeLf, sha256Hex, studioError, withPathLock, writeFileAtomic } from './live-hub.mjs';
 
 const MEDIA_MIMES = {
   '.mp4': 'video/mp4',
@@ -70,20 +72,24 @@ export function resolveFfmpegBinaries() {
   };
 }
 
-function runProcess(cmd, args, timeoutMs = 60_000) {
+function runProcess(cmd, args, timeoutMs = 60_000, { binary = false, stdoutFd } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', stdoutFd ?? 'pipe', 'pipe'],
     });
     let stdout = '';
+    const chunks = [];
     let stderr = '';
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch {}
       reject(new Error(`Command timed out after ${timeoutMs}ms: ${cmd}`));
     }, timeoutMs);
 
-    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stdout?.on('data', (d) => {
+      if (binary) chunks.push(d);
+      else stdout += d.toString('utf8');
+    });
     child.stderr.on('data', (d) => {
       if (stderr.length < 32_768) stderr += d.toString('utf8');
     });
@@ -93,7 +99,7 @@ function runProcess(cmd, args, timeoutMs = 60_000) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve({ stdout, stderr });
+      if (code === 0) resolve({ stdout: binary ? Buffer.concat(chunks) : stdout, stderr });
       else reject(new Error(`${path.basename(cmd)} exited with code ${code}: ${stderr.slice(-600)}`));
     });
   });
@@ -367,4 +373,260 @@ export async function findSidecarSubtitles(videoPath) {
     // ignore unreadable directory
   }
   return out;
+}
+
+function mediaInteger(value, name, max) {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 1 || number > max) {
+    throw studioError('STUDIO_BAD_REQUEST', `${name} must be an integer from 1 to ${max}.`);
+  }
+  return number;
+}
+
+async function mediaCacheKey(filePath, cacheDir, options) {
+  const source = await fsp.realpath(filePath);
+  const stat = await fsp.stat(source, { bigint: true });
+  if (!stat.isFile()) throw studioError('STUDIO_BAD_REQUEST', 'Media source must be a regular file.');
+  const dir = path.resolve(cacheDir ?? path.join(os.tmpdir(), 'markpilot-studio-media-cache'));
+  await fsp.mkdir(dir, { recursive: true });
+  const identity = [source, ...[stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String)];
+  return { source, dir, key: sha256Hex(JSON.stringify([1, identity, options])) };
+}
+
+async function readMediaCache(filePath) {
+  try {
+    return JSON.parse(await fsp.readFile(filePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+async function waveformBuckets(pcm, buckets, samples) {
+  const peaks = Array(buckets).fill(0);
+  const rms = Array(buckets).fill(0);
+  if (!samples) return { peaks, rms };
+  const normalized = (value) => Math.round(value / 32768 * 10_000) / 10_000;
+  let bucket = 0;
+  let end = Math.floor(samples / buckets);
+  let peak = 0;
+  let totalSquares = 0;
+  let count = 0;
+  let position = 0;
+  let carry;
+  const flush = () => {
+    if (count) {
+      peaks[bucket] = normalized(peak);
+      rms[bucket] = normalized(Math.sqrt(totalSquares / count));
+    }
+    peak = 0;
+    totalSquares = 0;
+    count = 0;
+    end = Math.floor((++bucket + 1) * samples / buckets);
+  };
+  for await (const chunk of pcm.createReadStream({ start: 0, end: samples * 2 - 1, autoClose: false })) {
+    const bytes = carry ? Buffer.concat([carry, chunk]) : chunk;
+    for (let offset = 0; offset + 1 < bytes.length; offset += 2) {
+      while (position === end) flush();
+      const sample = bytes.readInt16LE(offset);
+      peak = Math.max(peak, Math.abs(sample));
+      totalSquares += sample * sample;
+      count++;
+      position++;
+    }
+    carry = bytes.length % 2 ? bytes.subarray(-1) : undefined;
+  }
+  flush();
+  return { peaks, rms };
+}
+
+async function decodeWaveform(source, workDir, count, sampleRate) {
+  const { ffmpeg } = resolveFfmpegBinaries();
+  const name = path.join(workDir, `.waveform-${randomUUID()}.pcm`);
+  const file = await fsp.open(name, 'wx+', 0o600);
+  try {
+    await runProcess(ffmpeg, [
+      '-v', 'error', '-nostdin', '-i', source, '-map', '0:a:0',
+      '-ac', '1', '-ar', String(sampleRate), '-f', 's16le', '-',
+    ], 120_000, { stdoutFd: file.fd });
+    const samples = Math.floor((await file.stat()).size / 2);
+    return { samples, ...await waveformBuckets(file, count, samples) };
+  } finally {
+    await file.close();
+    await fsp.unlink(name);
+  }
+}
+
+export async function extractAudioWaveform(filePath, { buckets = 240, cacheDir } = {}) {
+  const count = mediaInteger(buckets, 'buckets', 10_000);
+  const { source, dir, key } = await mediaCacheKey(filePath, cacheDir, ['waveform', count]);
+  const cachePath = path.join(dir, `waveform-${key}.json`);
+  return withPathLock(cachePath, async () => {
+    const cached = await readMediaCache(cachePath);
+    if (cached?.peaks?.length === count && cached.rms?.length === count) return cached;
+    const info = await probeMedia(source);
+    const sampleRate = 2000;
+    let hasAudio = info.hasAudio;
+    let waveform;
+    if (info.hasAudio) {
+      try {
+        waveform = await decodeWaveform(source, dir, count, sampleRate);
+      } catch (error) {
+        if (!/stream map .* matches no streams/i.test(error.message)) throw error;
+        hasAudio = false;
+      }
+    }
+    const { samples, ...amplitude } = waveform ?? { samples: 0, ...await waveformBuckets(null, count, 0) };
+    const result = {
+      filePath: source, buckets: count, sampleRate, hasAudio,
+      duration: info.duration || samples / sampleRate, ...amplitude,
+    };
+    await writeFileAtomic(cachePath, Buffer.from(JSON.stringify(result)));
+    return result;
+  });
+}
+
+async function hasCachedFrame(filePath) {
+  try {
+    const stat = await fsp.lstat(filePath);
+    return stat.isFile() && stat.size > 0;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+export async function extractMediaThumbnails(filePath, { count = 8, width = 240, cacheDir } = {}) {
+  count = mediaInteger(count, 'count', 120);
+  width = mediaInteger(width, 'width', 1920);
+  const { source, dir, key } = await mediaCacheKey(filePath, cacheDir, ['thumbnails', count, width]);
+  const manifest = path.join(dir, `thumbnails-${key}.json`);
+  const frameName = (index) => `thumb-${key}-${index}.jpg`;
+  const result = (times) => ({
+    frames: times.map((timeSeconds, index) => ({
+      index, timeSeconds, filePath: path.join(dir, frameName(index)),
+      url: `/api/media/thumb-file?file=${encodeURIComponent(frameName(index))}`,
+    })),
+  });
+  return withPathLock(manifest, async () => {
+    const cached = await readMediaCache(manifest);
+    if (Array.isArray(cached) && (cached.length === 0 || cached.length === count) &&
+        (await Promise.all(cached.map((_, index) => hasCachedFrame(path.join(dir, frameName(index)))))).every(Boolean)) {
+      return result(cached);
+    }
+    const info = await probeMedia(source);
+    const duration = Math.max(0, info.duration || 0);
+    const times = info.hasVideo ? Array.from({ length: count }, (_, index) =>
+      Math.round(duration * index / count * 1000) / 1000) : [];
+    const { ffmpeg } = resolveFfmpegBinaries();
+    const frame = async (time) => (await runProcess(ffmpeg, [
+      '-v', 'error', '-nostdin', '-ss', time.toFixed(3), '-i', source,
+      '-map', '0:v:0', '-frames:v', '1', '-vf', `scale=${width}:-2`,
+      '-c:v', 'mjpeg', '-threads:v', '1', '-f', 'image2pipe', '-',
+    ], 30_000, { binary: true })).stdout;
+    let firstFrame;
+    const frameAtStart = () => firstFrame ??= frame(0);
+    for (let start = 0; start < times.length; start += 4) {
+      await Promise.all(times.slice(start, start + 4).map(async (time, offset) => {
+        const index = start + offset;
+        const filePath = path.join(dir, frameName(index));
+        if (await hasCachedFrame(filePath)) return;
+        let bytes = time === 0 ? await frameAtStart() : await frame(time);
+        if (!bytes.length && time > 0) {
+          const lastPossibleFrame = Math.max(0, duration - 1 / (info.fps || 30));
+          const retryAt = Math.min(time, lastPossibleFrame);
+          bytes = retryAt < time ? await frame(retryAt) : Buffer.alloc(0);
+          if (!bytes.length) bytes = await frameAtStart();
+        }
+        if (!bytes.length) throw new Error(`FFmpeg produced no preview frame for ${source}`);
+        await writeFileAtomic(filePath, bytes);
+      }));
+    }
+    await writeFileAtomic(manifest, Buffer.from(JSON.stringify(times)));
+    return result(times);
+  });
+}
+
+const SUBTITLE_TIMESTAMP = /^(?:(\d+):)?([0-5]?\d):([0-5]\d)[.,](\d{1,3})$/;
+
+function subtitleSeconds(label) {
+  const match = SUBTITLE_TIMESTAMP.exec(String(label ?? ''));
+  if (!match) return NaN;
+  const [, hours = '0', minutes, seconds, fraction] = match;
+  return Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds) + Number(fraction.padEnd(3, '0')) / 1000;
+}
+
+function subtitleLabel(seconds, format) {
+  const millis = Math.round(seconds * 1000);
+  const hh = String(Math.floor(millis / 3_600_000)).padStart(2, '0');
+  const mm = String(Math.floor(millis / 60_000) % 60).padStart(2, '0');
+  const ss = String(Math.floor(millis / 1000) % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}${format === 'srt' ? ',' : '.'}${String(millis % 1000).padStart(3, '0')}`;
+}
+
+function parseSubtitleText(text) {
+  const cues = [];
+  for (const block of normalizeLf(text).replace(/^\uFEFF/, '').split(/\n[ \t]*\n+/)) {
+    const lines = block.replace(/^\n+|\n+$/g, '').split('\n');
+    const head = lines[0].trim();
+    if (!head || /^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/.test(head)) continue;
+    const timeLine = head.includes('-->') ? 0 : 1;
+    const timing = /^\s*(\S+)\s+-->\s+(\S+)(?:[ \t]+(.*?))?\s*$/.exec(lines[timeLine] || '');
+    if (!timing) continue;
+    const [, startLabel, endLabel, settings] = timing;
+    const startSeconds = subtitleSeconds(startLabel);
+    const endSeconds = subtitleSeconds(endLabel);
+    if (!Number.isFinite(startSeconds) || !Number.isFinite(endSeconds) || endSeconds < startSeconds) continue;
+    const index = cues.length + 1;
+    cues.push({
+      id: timeLine ? head : String(index), index, startSeconds, endSeconds, startLabel, endLabel,
+      text: lines.slice(timeLine + 1).join('\n'),
+      ...(settings ? { settings } : {}),
+    });
+  }
+  return cues;
+}
+
+export async function parseSubtitles(textOrPath) {
+  let text = textOrPath;
+  if (typeof textOrPath === 'string' && !/[\r\n]|-->|^\uFEFF?WEBVTT(?:\s|$)/.test(textOrPath) &&
+      /\.(?:srt|vtt)$/i.test(textOrPath)) {
+    text = await fsp.readFile(textOrPath);
+  }
+  if (Buffer.isBuffer(text)) {
+    const encoding = text[0] === 0xff && text[1] === 0xfe ? 'utf-16le' :
+      text[0] === 0xfe && text[1] === 0xff ? 'utf-16be' : 'utf-8';
+    text = new TextDecoder(encoding).decode(text);
+  }
+  if (typeof text !== 'string') throw studioError('STUDIO_BAD_REQUEST', 'Subtitle text or a local subtitle path is required.');
+  return parseSubtitleText(text);
+}
+
+export async function writeSubtitles(filePath, cues, format = path.extname(filePath).slice(1)) {
+  const kind = String(format).toLowerCase().replace(/^\./, '');
+  if (!['vtt', 'srt'].includes(kind) || !Array.isArray(cues)) {
+    throw studioError('STUDIO_BAD_REQUEST', 'Subtitle cues must be an array and the format must be vtt or srt.');
+  }
+  const blocks = cues.map((cue, i) => {
+    if (!cue || typeof cue !== 'object' || Array.isArray(cue)) {
+      throw studioError('STUDIO_BAD_REQUEST', `Invalid subtitle cue ${i + 1}.`);
+    }
+    const start = cue.startSeconds ?? subtitleSeconds(cue.startLabel);
+    const end = cue.endSeconds ?? subtitleSeconds(cue.endLabel);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start ||
+        !Number.isSafeInteger(Math.round(end * 1000))) {
+      throw studioError('STUDIO_BAD_REQUEST', `Invalid subtitle times for cue ${i + 1}.`);
+    }
+    const id = String(cue.id ?? '').trim();
+    const safeId = id && !/[\r\n]|-->|^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/.test(id);
+    const cueId = kind === 'srt' ? (/^\d+$/.test(id) ? id : String(i + 1)) : (safeId ? id : String(i + 1));
+    const settings = kind === 'vtt' && cue.settings ? ' ' + String(cue.settings).replace(/[\r\n]+/g, ' ').trim() : '';
+    const text = normalizeLf(cue.text).replace(/^\n+|\n+$/g, '').replace(/\n[ \t]*\n+/g, '\n');
+    return `${cueId}\n${subtitleLabel(start, kind)} --> ${subtitleLabel(end, kind)}${settings}\n${text}`;
+  });
+  const content = (kind === 'vtt' ? 'WEBVTT\n\n' : '') + (blocks.length ? blocks.join('\n\n') + '\n' : '');
+  const fullPath = path.resolve(filePath);
+  const bytes = Buffer.from(content);
+  await writeFileAtomic(fullPath, bytes);
+  return { filePath: fullPath, format: kind, bytes: bytes.length, revision: makeRevision('subtitles', bytes), cues: parseSubtitleText(content) };
 }

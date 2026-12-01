@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import JSZip from 'jszip';
-import { XMLParser } from 'fast-xml-parser';
+import { XMLParser, XMLBuilder } from 'fast-xml-parser';
 import PptxGenPkg from 'pptxgenjs';
 import { writeFileAtomic, makeRevision, canonicalizePath } from './live-hub.mjs';
 
@@ -20,6 +20,8 @@ const xmlParser = new XMLParser({
   removeNSPrefix: true,
   parseTagValue: false,
   trimValues: false,
+  // Keep text fields and hard line breaks in their original position among runs.
+  updateTag: (tag) => tag === 'br' || tag === 'fld' ? 'r' : tag,
 });
 
 function asArray(v) {
@@ -100,70 +102,164 @@ function parseThemeColors(themeXml) {
   return map;
 }
 
-function extractTxBody(txBody, themeMap) {
-  if (!txBody) return { text: '', align: 'left', fontSize: 18, bold: false, italic: false, color: null, fontFamily: null };
-  const paragraphs = asArray(txBody.p);
-  const lines = [];
-  let firstStyle = {
-    align: 'left',
-    fontSize: null,
-    bold: false,
-    italic: false,
-    color: null,
-    fontFamily: null,
-  };
-  let capturedFirst = false;
+const ALIGNMENTS = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist: 'justify' };
+const SHAPE_GEOMETRIES = {
+  rect: 'rect', roundRect: 'roundRect', ellipse: 'ellipse', triangle: 'triangle', line: 'line',
+  arrow: 'rightArrow', rightArrow: 'rightArrow', diamond: 'diamond', chevron: 'chevron',
+  callout: 'wedgeRoundRectCallout', star: 'star5',
+};
 
-  for (const p of paragraphs) {
-    const pPr = p?.pPr;
-    const algn = pPr?.['@_algn'];
-    const pAlign = algn === 'ctr' ? 'center' : algn === 'r' ? 'right' : algn === 'just' ? 'justify' : null;
-    const hasBullet = !!(pPr?.buChar || pPr?.buAutoNum);
+function boolAttr(value) {
+  return value === '1' || value === 'true';
+}
 
-    const runs = asArray(p?.r);
-    let lineText = '';
-    for (const r of runs) {
-      const tVal = r?.t;
-      const str = typeof tVal === 'string' || typeof tVal === 'number'
-        ? String(tVal)
-        : (tVal?.['#text'] !== undefined ? String(tVal['#text']) : '');
-      lineText += str;
-
-      if (!capturedFirst && str.trim()) {
-        capturedFirst = true;
-        const rPr = r?.rPr || pPr?.defRPr;
-        if (pAlign) firstStyle.align = pAlign;
-        if (rPr) {
-          const szHundredths = Number(rPr['@_sz'] || 0);
-          if (szHundredths > 0) firstStyle.fontSize = Math.round(szHundredths / 100);
-          if (rPr['@_b'] === '1' || rPr['@_b'] === 'true') firstStyle.bold = true;
-          if (rPr['@_i'] === '1' || rPr['@_i'] === 'true') firstStyle.italic = true;
-          const col = extractSolidFill(rPr, themeMap);
-          if (col && col !== 'transparent') firstStyle.color = col;
-          if (rPr.latin?.['@_typeface']) firstStyle.fontFamily = rPr.latin['@_typeface'];
-          else if (rPr.ea?.['@_typeface']) firstStyle.fontFamily = rPr.ea['@_typeface'];
-        }
-      }
-    }
-    if (!runs.length && p?.fld) {
-      const flds = asArray(p.fld);
-      lineText = flds.map((f) => f?.t ?? '').join('');
-    }
-    if (hasBullet && lineText.trim() && !/^[•\-*]/.test(lineText.trim())) {
-      lineText = `• ${lineText}`;
-    }
-    lines.push(lineText);
-  }
-
+function runFormatting(properties, theme) {
+  if (!properties) return {};
+  const color = extractSolidFill(properties, theme);
+  const size = Number(properties['@_sz']);
+  const family = properties.latin?.['@_typeface'] || properties.ea?.['@_typeface'];
   return {
-    text: lines.join('\n'),
-    align: firstStyle.align || 'left',
-    fontSize: firstStyle.fontSize || 18,
-    bold: firstStyle.bold,
-    italic: firstStyle.italic,
-    color: firstStyle.color,
-    fontFamily: firstStyle.fontFamily,
+    ...(size > 0 ? { fontSize: size / 100 } : {}),
+    ...(color && color !== 'transparent' ? { color } : {}),
+    ...(properties['@_b'] !== undefined ? { bold: boolAttr(properties['@_b']) } : {}),
+    ...(properties['@_i'] !== undefined ? { italic: boolAttr(properties['@_i']) } : {}),
+    ...(properties['@_u'] !== undefined ? { underline: properties['@_u'] !== 'none' } : {}),
+    ...(properties['@_strike'] !== undefined ? { strikeout: properties['@_strike'] !== 'noStrike' } : {}),
+    ...(family ? { fontFamily: family } : {}),
   };
+}
+
+function paragraphFormatting(properties, theme) {
+  if (!properties) return {};
+  const align = ALIGNMENTS[properties['@_algn']];
+  const char = properties.buChar?.['@_char'];
+  const number = properties.buAutoNum;
+  const bullet = properties.buNone !== undefined ? { bullet: false, bulletChar: undefined, bulletType: undefined } :
+    char || number ? {
+      bullet: true,
+      bulletChar: char,
+      bulletType: number?.['@_type'],
+      bulletStart: number ? Number(number['@_startAt'] || 1) : undefined,
+    } : {};
+  return { ...(align ? { align } : {}), ...bullet, ...runFormatting(properties.defRPr, theme) };
+}
+
+function levelFormatting(style, level, theme) {
+  return {
+    ...paragraphFormatting(style?.defPPr, theme),
+    ...paragraphFormatting(style?.[`lvl${level + 1}pPr`], theme),
+  };
+}
+
+function inheritedTextFormatting(shape, level, theme) {
+  const body = shape?.txBody;
+  const paragraphs = asArray(body?.p);
+  const paragraph = paragraphs.find((p) => Number(p?.pPr?.['@_lvl'] || 0) === level);
+  const textRun = asArray(paragraph?.r).find((run) => run?.t !== undefined);
+  const referenceColor = resolveColorNode(shape?.style?.fontRef, theme);
+  return {
+    ...(referenceColor ? { color: referenceColor } : {}),
+    ...levelFormatting(body?.lstStyle, level, theme),
+    ...paragraphFormatting(paragraph?.pPr, theme),
+    ...runFormatting(paragraph?.endParaRPr, theme),
+    ...runFormatting(textRun?.rPr, theme),
+  };
+}
+
+function legacyParagraphText(paragraphs) {
+  return paragraphs.map(({ text, bullet }) =>
+    bullet && text.trim() && !/^[•\-*]/.test(text.trim()) ? `• ${text}` : text).join('\n');
+}
+
+function extractTxBody(txBody, theme, inherited = () => ({})) {
+  const paragraphs = asArray(txBody?.p).map((paragraph) => {
+    const level = Number(paragraph?.pPr?.['@_lvl'] || 0);
+    const {
+      align = 'left', bullet = false, bulletChar, bulletType, bulletStart, ...defaults
+    } = {
+      ...inherited(level),
+      ...levelFormatting(txBody?.lstStyle, level, theme),
+      ...paragraphFormatting(paragraph?.pPr, theme),
+    };
+    const runs = asArray(paragraph?.r ?? paragraph?.fld).map((run) => {
+      const value = run?.t;
+      const text = value === undefined ? '\n' : String(value?.['#text'] ?? value ?? '');
+      return { ...defaults, ...runFormatting(run?.rPr, theme), text };
+    });
+    return {
+      text: runs.map((run) => run.text).join(''), bullet, level, align, runs,
+      ...(bulletChar ? { bulletChar } : {}),
+      ...(bulletType ? { bulletType, bulletStart } : {}),
+    };
+  });
+  const first = paragraphs.find((p) => p.runs.some((run) => run.text.trim())) || paragraphs[0];
+  const firstRun = first?.runs.find((run) => run.text.trim());
+  const fallback = inherited(first?.level || 0);
+  return {
+    text: legacyParagraphText(paragraphs), paragraphs,
+    align: first?.align || fallback.align || 'left',
+    fontSize: Math.round(firstRun?.fontSize || fallback.fontSize || 18),
+    bold: firstRun?.bold ?? fallback.bold ?? false,
+    italic: firstRun?.italic ?? fallback.italic ?? false,
+    color: firstRun?.color || fallback.color || null,
+    fontFamily: firstRun?.fontFamily || fallback.fontFamily || null,
+  };
+}
+
+function placeholderOf(shape) {
+  return shape?.nvSpPr?.nvPr?.ph ?? shape?.nvPicPr?.nvPr?.ph ?? shape?.nvGraphicFramePr?.nvPr?.ph;
+}
+
+function phType(ph) {
+  const type = ph?.['@_type'];
+  return type === 'ctrTitle' ? 'title' : type || 'obj';
+}
+
+function matchPlaceholder(part, wanted, isMaster = false) {
+  if (wanted === undefined) return undefined;
+  const shapes = asArray(part?.cSld?.spTree?.sp).filter((shape) => placeholderOf(shape) !== undefined);
+  const type = phType(wanted);
+  const idx = wanted?.['@_idx'];
+  if (idx !== undefined && !isMaster) {
+    const byIndex = shapes.filter((shape) => (placeholderOf(shape)?.['@_idx'] ?? '0') === idx);
+    const matchingType = byIndex.find((shape) => phType(placeholderOf(shape)) === type);
+    if (matchingType || byIndex.length) return matchingType || byIndex[0];
+  }
+  const byType = shapes.filter((shape) => phType(placeholderOf(shape)) === type);
+  if (byType.length) {
+    return byType.find((shape) => (placeholderOf(shape)?.['@_idx'] ?? '0') === (idx ?? '0')) || byType[0];
+  }
+  if (isMaster && ['obj', 'subTitle', 'chart', 'tbl', 'pic', 'clipArt', 'dgm', 'media'].includes(type)) {
+    return shapes.find((shape) => phType(placeholderOf(shape)) === 'body') || matchPlaceholder(part, wanted);
+  }
+}
+
+function inheritedTransform(...shapes) {
+  const transforms = shapes.map((shape) => shape?.spPr?.xfrm ?? shape?.xfrm).filter(Boolean);
+  const xfrm = Object.assign({}, ...transforms.reverse());
+  return xfrm.off && xfrm.ext ? xfrm : null;
+}
+
+function shapeTypeFromGeometry(geometry) {
+  if (/^star\d+$/i.test(geometry)) return 'star';
+  if (/callout/i.test(geometry)) return 'callout';
+  return Object.hasOwn(SHAPE_GEOMETRIES, geometry) ? geometry : 'rect';
+}
+
+function getBackground(parts, theme) {
+  const background = parts.find((part) => part?.cSld?.bg)?.cSld.bg;
+  const color = extractSolidFill(background?.bgPr, theme) || resolveColorNode(background?.bgRef, theme);
+  return color && color !== 'transparent' ? color : '#FFFFFF';
+}
+
+function themeWithColorMaps(theme, master, layout, slide) {
+  const map = {
+    ...master?.clrMap,
+    ...layout?.clrMapOvr?.overrideClrMapping,
+    ...slide?.clrMapOvr?.overrideClrMapping,
+  };
+  return { ...theme, ...Object.fromEntries(Object.entries(map).flatMap(([key, value]) =>
+    key.startsWith('@_') && theme[value] ? [[key.slice(2), theme[value]]] : [])) };
 }
 
 function parseRelsXml(xmlStr) {
@@ -203,9 +299,22 @@ export async function readPptx(filePath) {
     throw new Error(`Invalid .pptx archive (missing ppt/presentation.xml): ${canon}`);
   }
 
-  // Theme colors
-  const themeFile = zip.file('ppt/theme/theme1.xml');
-  const themeMap = parseThemeColors(themeFile ? await themeFile.async('string') : '');
+  const parts = new Map();
+  const relationships = new Map();
+  const themes = new Map();
+  const readCached = (cache, name, parse) => {
+    if (!cache.has(name)) {
+      cache.set(name, Promise.resolve(zip.file(name)?.async('string')).then((xml) => parse(xml || '')));
+    }
+    return cache.get(name);
+  };
+  const readPart = (name) => readCached(parts, name, (xml) => xml ? xmlParser.parse(xml) : {});
+  const readRels = (name) => readCached(relationships, path.posix.join(path.posix.dirname(name), '_rels', path.posix.basename(name) + '.rels'), parseRelsXml);
+  const relatedPart = async (name, type) => {
+    if (!name) return null;
+    const rel = [...(await readRels(name)).values()].find((entry) => entry.type.endsWith('/' + type));
+    return rel ? resolvePptZipTarget(path.posix.dirname(name), rel.target) : null;
+  };
 
   const presParsed = xmlParser.parse(await presXmlFile.async('string'));
   const presRoot = presParsed?.presentation || {};
@@ -246,24 +355,19 @@ export async function readPptx(filePath) {
   const slides = [];
   for (let sIdx = 0; sIdx < slidePaths.length; sIdx++) {
     const sPath = slidePaths[sIdx];
-    const sFile = zip.file(sPath);
-    if (!sFile) continue;
+    if (!zip.file(sPath)) continue;
 
     const sDir = path.posix.dirname(sPath);
-    const sBase = path.posix.basename(sPath);
-    const sRelsFile = zip.file(`${sDir}/_rels/${sBase}.rels`);
-    const sRels = parseRelsXml(sRelsFile ? await sRelsFile.async('string') : '');
-
-    const sParsed = xmlParser.parse(await sFile.async('string'));
-    const cSld = sParsed?.sld?.cSld || {};
-
-    // Slide background
-    let background = '#FFFFFF';
-    const bgPr = cSld.bg?.bgPr;
-    const bgColor = extractSolidFill(bgPr, themeMap);
-    if (bgColor && bgColor !== 'transparent') {
-      background = bgColor;
-    }
+    const [sRels, sParsed, layoutPath] = await Promise.all([readRels(sPath), readPart(sPath), relatedPart(sPath, 'slideLayout')]);
+    const [layoutPart, masterPath] = await Promise.all([layoutPath ? readPart(layoutPath) : null, relatedPart(layoutPath, 'slideMaster')]);
+    const [masterPart, themePath] = await Promise.all([masterPath ? readPart(masterPath) : null, relatedPart(masterPath, 'theme')]);
+    const slideRoot = sParsed.sld;
+    const layout = layoutPart?.sldLayout;
+    const master = masterPart?.sldMaster;
+    const theme = await readCached(themes, themePath || 'ppt/theme/theme1.xml', parseThemeColors);
+    const themeMap = themeWithColorMaps(theme, master, layout, slideRoot);
+    const cSld = slideRoot?.cSld || {};
+    const background = getBackground([slideRoot, layout, master], themeMap);
 
     // Speaker notes
     let notes = '';
@@ -293,8 +397,11 @@ export async function readPptx(filePath) {
     const collectFromTree = async (treeNode) => {
       // 1. Shapes & TextBoxes (<p:sp>)
       for (const sp of asArray(treeNode.sp)) {
-        const xfrm = sp?.spPr?.xfrm;
-        if (!xfrm?.off || !xfrm?.ext) continue;
+        const ph = placeholderOf(sp);
+        const layoutShape = matchPlaceholder(layout, ph);
+        const masterShape = matchPlaceholder(master, placeholderOf(layoutShape) ?? ph, true);
+        const xfrm = inheritedTransform(sp, layoutShape, masterShape);
+        if (!xfrm) continue;
         const x = emuToX(xfrm.off['@_x']);
         const y = emuToY(xfrm.off['@_y']);
         const w = Math.max(24, emuToX(xfrm.ext['@_cx']));
@@ -308,19 +415,30 @@ export async function readPptx(filePath) {
         const stroke = extractSolidFill(strokeNode, themeMap);
         const strokeWidth = strokeNode?.['@_w'] ? Math.max(1, Math.round(Number(strokeNode['@_w']) / 12700)) : (stroke && stroke !== 'transparent' ? 1.5 : 0);
 
-        const tx = extractTxBody(sp?.txBody, themeMap);
+        const type = phType(placeholderOf(layoutShape) ?? ph);
+        const style = type === 'title' ? 'titleStyle' : ['obj', 'body', 'subTitle'].includes(type) ? 'bodyStyle' : 'otherStyle';
+        const fontRef = resolveColorNode(sp?.style?.fontRef, themeMap);
+        const tx = extractTxBody(sp?.txBody, themeMap, (level) => ({
+          ...(ph !== undefined ? levelFormatting(master?.txStyles?.[style], level, themeMap) : {}),
+          ...inheritedTextFormatting(masterShape, level, themeMap),
+          ...inheritedTextFormatting(layoutShape, level, themeMap),
+          ...(fontRef ? { color: fontRef } : {}),
+        }));
         const hasVisibleShape = (fill && fill !== 'transparent') || (stroke && stroke !== 'transparent') || (prst !== 'rect' && !isTextBoxFlag);
+        const shapeType = shapeTypeFromGeometry(prst);
 
         elements.push({
           id: `el-${sIdx + 1}-${elSeq++}`,
           type: hasVisibleShape && !isTextBoxFlag ? 'shape' : 'text',
-          shapeType: prst === 'ellipse' ? 'ellipse' : prst === 'roundRect' ? 'roundRect' : prst === 'triangle' ? 'triangle' : prst === 'line' ? 'line' : 'rect',
+          shapeType,
+          ...(['star', 'callout'].includes(shapeType) || SHAPE_GEOMETRIES[shapeType] !== prst ? { geometry: prst } : {}),
           x,
           y,
           w,
           h,
           rotate: rot,
           text: tx.text,
+          paragraphs: tx.paragraphs,
           style: {
             fill: fill && fill !== 'transparent' ? fill : 'transparent',
             stroke: stroke && stroke !== 'transparent' ? stroke : 'transparent',
@@ -336,9 +454,43 @@ export async function readPptx(filePath) {
         });
       }
 
+      for (const connector of asArray(treeNode.cxnSp)) {
+        const xfrm = inheritedTransform(connector);
+        if (!xfrm) continue;
+        const line = connector.spPr?.ln;
+        const stroke = extractSolidFill(line, themeMap) ||
+          resolveColorNode(connector.style?.lnRef, themeMap) ||
+          (isDarkHex(background) ? '#F8FAFC' : '#0F172A');
+        elements.push({
+          id: `el-${sIdx + 1}-${elSeq++}`,
+          type: 'shape',
+          shapeType: 'line',
+          connector: true,
+          geometry: connector.spPr?.prstGeom?.['@_prst'] || 'line',
+          x: emuToX(xfrm.off['@_x']),
+          y: emuToY(xfrm.off['@_y']),
+          w: emuToX(xfrm.ext['@_cx']),
+          h: emuToY(xfrm.ext['@_cy']),
+          rotate: Math.round(Number(xfrm['@_rot'] || 0) / 60000),
+          flipH: boolAttr(xfrm['@_flipH']),
+          flipV: boolAttr(xfrm['@_flipV']),
+          text: '',
+          paragraphs: [],
+          style: {
+            fill: 'transparent', stroke,
+            strokeWidth: line?.['@_w'] ? Number(line['@_w']) / 12700 : 1.5,
+            beginArrowType: line?.headEnd?.['@_type'],
+            endArrowType: line?.tailEnd?.['@_type'],
+          },
+        });
+      }
+
       // 2. Pictures (<p:pic>)
       for (const pic of asArray(treeNode.pic)) {
-        const xfrm = pic?.spPr?.xfrm;
+        const ph = placeholderOf(pic);
+        const layoutShape = matchPlaceholder(layout, ph);
+        const masterShape = matchPlaceholder(master, placeholderOf(layoutShape) ?? ph, true);
+        const xfrm = inheritedTransform(pic, layoutShape, masterShape);
         if (!xfrm?.off || !xfrm?.ext) continue;
         const x = emuToX(xfrm.off['@_x']);
         const y = emuToY(xfrm.off['@_y']);
@@ -453,6 +605,120 @@ function isDarkHex(hex) {
   return (r * 299 + g * 587 + b * 114) / 1000 < 128;
 }
 
+function normalizeParagraphs(paragraphs) {
+  return paragraphs.map((paragraph) => {
+    const runs = paragraph.runs?.length
+      ? paragraph.runs.map((run) => ({ ...run, text: String(run.text ?? '') }))
+      : [{ text: String(paragraph.text ?? '') }];
+    return { ...paragraph, text: runs.map((run) => run.text).join(''), runs };
+  });
+}
+
+function saveableParagraphs(el) {
+  if (!el.paragraphs?.length) return null;
+  const paragraphs = normalizeParagraphs(el.paragraphs);
+  const plain = paragraphs.map((paragraph) => paragraph.text).join('\n');
+  if (el.text != null && el.text !== plain && el.text !== legacyParagraphText(paragraphs)) return null;
+  return paragraphs;
+}
+
+function updateElementStyle(element, patch) {
+  const previous = element.style || {};
+  for (const paragraph of element.paragraphs || []) {
+    if (patch.align && paragraph.align === previous.align) paragraph.align = patch.align;
+    for (const run of paragraph.runs) {
+      for (const field of ['color', 'fontSize', 'fontFamily', 'bold', 'italic']) {
+        const value = field === 'fontSize' && run.fontSize != null ? Math.round(run.fontSize) : run[field];
+        if (patch[field] !== undefined && (value === undefined || value === previous[field])) {
+          run[field] = field === 'fontSize' ? Math.max(8, Math.round(Number(patch.fontSize) * 0.75)) : patch[field];
+        }
+      }
+    }
+  }
+  element.style = { ...previous, ...patch };
+}
+
+const pptxXmlOptions = { preserveOrder: true, ignoreAttributes: false, parseTagValue: false, trimValues: false };
+const pptxXmlParser = new XMLParser(pptxXmlOptions);
+const pptxXmlBuilder = new XMLBuilder({ ...pptxXmlOptions, suppressEmptyNode: true });
+
+function pptNode(tag, children = [], attrs = {}) {
+  const fields = Object.entries(attrs).filter(([, value]) => value !== undefined && value !== null);
+  return { [tag]: children, ...(fields.length ? { ':@': Object.fromEntries(fields.map(([key, value]) => [`@_${key}`, String(value)])) } : {}) };
+}
+
+function pptChild(parent, parentTag, tag) {
+  return parent[parentTag]?.find((node) => Object.hasOwn(node, tag));
+}
+
+function richParagraphXml(paragraph, defaults) {
+  const align = { left: 'l', center: 'ctr', right: 'r', justify: 'just' }[paragraph.align || defaults.align];
+  const level = Math.max(0, Math.min(8, Math.floor(Number(paragraph.level) || 0)));
+  const bullet = paragraph.bulletType && /^[A-Za-z0-9]+$/.test(paragraph.bulletType)
+    ? pptNode('a:buAutoNum', [], { type: paragraph.bulletType, startAt: Number(paragraph.bulletStart) || undefined })
+    : paragraph.bullet
+      ? pptNode('a:buChar', [], { char: paragraph.bulletChar || '•' })
+      : pptNode('a:buNone');
+  const nodes = [pptNode('a:pPr', [bullet], { algn: align, lvl: level || undefined })];
+  for (const run of paragraph.runs) {
+    const color = normalizeHex(run.color || defaults.color);
+    const font = run.fontFamily || run.fontFace || defaults.fontFace;
+    const size = Number(run.fontSize || defaults.fontSize);
+    const properties = pptNode('a:rPr', [
+      ...(color ? [pptNode('a:solidFill', [pptNode('a:srgbClr', [], { val: color.slice(1) })])] : []),
+      ...(font ? [pptNode('a:latin', [], { typeface: font })] : []),
+    ], {
+      lang: 'en-US',
+      sz: size > 0 ? Math.round(size * 100) : undefined,
+      b: (run.bold ?? defaults.bold) ? 1 : 0,
+      i: (run.italic ?? defaults.italic) ? 1 : 0,
+      u: run.underline ? 'sng' : undefined,
+      strike: run.strikeout ? 'sngStrike' : undefined,
+    });
+    for (const [i, text] of run.text.split(/\r\n?|\n/).entries()) {
+      if (i) nodes.push(pptNode('a:br', [properties]));
+      if (text) nodes.push(pptNode('a:r', [properties, pptNode('a:t', [{ '#text': text }])]));
+    }
+  }
+  nodes.push(pptNode('a:endParaRPr', [], { lang: 'en-US' }));
+  return pptNode('a:p', nodes);
+}
+
+async function writeRichSlideParts(bytes, customShapes) {
+  if (!customShapes.size) return bytes;
+  const zip = await JSZip.loadAsync(bytes);
+  await Promise.all([...customShapes.entries()].map(async ([index, shapes]) => {
+    const name = `ppt/slides/slide${index}.xml`;
+    const file = zip.file(name);
+    const ast = pptxXmlParser.parse(await file.async('string'));
+    const root = ast.find((node) => node['p:sld']);
+    const slide = pptChild(root, 'p:sld', 'p:cSld');
+    const tree = pptChild(slide, 'p:cSld', 'p:spTree');
+    tree['p:spTree'] = tree['p:spTree'].map((node) => {
+      if (!node['p:sp']) return node;
+      const nv = pptChild(node, 'p:sp', 'p:nvSpPr');
+      const identity = pptChild(nv, 'p:nvSpPr', 'p:cNvPr');
+      const custom = shapes.get(identity?.[':@']?.['@_name']);
+      if (!custom) return node;
+      if (custom.connector) {
+        const properties = pptChild(node, 'p:sp', 'p:spPr');
+        return pptNode('p:cxnSp', [
+          pptNode('p:nvCxnSpPr', [identity, pptNode('p:cNvCxnSpPr'), pptNode('p:nvPr')]),
+          properties,
+        ]);
+      }
+      const body = pptChild(node, 'p:sp', 'p:txBody');
+      body['p:txBody'] = [
+        ...body['p:txBody'].filter((child) => !Object.hasOwn(child, 'a:p')),
+        ...custom.paragraphs.map((paragraph) => richParagraphXml(paragraph, custom.style)),
+      ];
+      return node;
+    });
+    zip.file(name, pptxXmlBuilder.build(ast));
+  }));
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
 /**
  * Serializes our rich interactive Slide Deck model into a standard OpenXML `.pptx` buffer using PptxGenJS 4.0.1.
  */
@@ -479,8 +745,16 @@ export async function buildPptxBuffer(deck) {
     ? deck.slides
     : [{ id: 'slide-1', background: '#FFFFFF', elements: [], notes: '' }];
 
-  for (const sData of slides) {
+  const customShapes = new Map();
+  for (const [index, sData] of slides.entries()) {
     const slide = pptx.addSlide();
+    const remember = (custom) => {
+      if (!customShapes.has(index + 1)) customShapes.set(index + 1, new Map());
+      const shapes = customShapes.get(index + 1);
+      const name = `MarkPilot shape ${shapes.size + 1}`;
+      shapes.set(name, custom);
+      return name;
+    };
     if (sData.background && sData.background !== 'transparent') {
       slide.background = { color: stripHash(sData.background, 'FFFFFF') };
     }
@@ -532,68 +806,48 @@ export async function buildPptxBuffer(deck) {
           h,
           border: { type: 'solid', pt: 1, color: stripHash(st.borderColor, 'CBD5E1') },
         });
-      } else if (el.type === 'shape') {
-        const shapeMap = {
-          rect: pptx.ShapeType.rect,
-          roundRect: pptx.ShapeType.roundRect,
-          ellipse: pptx.ShapeType.ellipse,
-          triangle: pptx.ShapeType.triangle,
-          line: pptx.ShapeType.line,
-        };
-        const shapeEnum = shapeMap[el.shapeType] || pptx.ShapeType.rect;
-        const hasFill = st.fill && st.fill !== 'transparent';
-        const hasStroke = st.stroke && st.stroke !== 'transparent' && Number(st.strokeWidth || 1) > 0;
-
-        if (el.text && String(el.text).trim()) {
-          slide.addText(String(el.text), {
-            shape: shapeEnum,
-            x,
-            y,
-            w,
-            h,
-            rotate: Number(el.rotate || 0),
-            fill: hasFill ? { color: stripHash(st.fill) } : undefined,
-            line: hasStroke ? { color: stripHash(st.stroke), width: Number(st.strokeWidth || 1.5) } : undefined,
-            color: stripHash(st.color, '0F172A'),
-            fontSize: Math.max(8, Math.round((Number(st.fontSize) || 18) * 0.75)),
-            bold: !!st.bold,
-            italic: !!st.italic,
-            align: st.align || 'center',
-            valign: 'middle',
-            rectRadius: el.shapeType === 'roundRect' ? 0.12 : undefined,
-          });
-        } else {
-          slide.addShape(shapeEnum, {
-            x,
-            y,
-            w,
-            h,
-            rotate: Number(el.rotate || 0),
-            fill: hasFill ? { color: stripHash(st.fill) } : undefined,
-            line: hasStroke ? { color: stripHash(st.stroke), width: Number(st.strokeWidth || 1.5) } : undefined,
-            rectRadius: el.shapeType === 'roundRect' ? 0.12 : undefined,
-          });
-        }
+      } else if (el.connector || el.type === 'connector') {
+        const geometry = /^(?:line(?:Inv)?|straightConnector1|(?:bent|curved)Connector[2-5])$/.test(el.geometry) ? el.geometry : 'line';
+        slide.addShape(geometry, {
+          x, y, w: Math.max(0, pxToInX(el.w)), h: Math.max(0, pxToInY(el.h)),
+          rotate: Number(el.rotate || 0), flipH: !!el.flipH, flipV: !!el.flipV,
+          line: st.stroke === 'transparent' ? { type: 'none' } : {
+            color: stripHash(st.stroke), width: Number(st.strokeWidth || 1.5),
+            beginArrowType: st.beginArrowType, endArrowType: st.endArrowType,
+          },
+          objectName: remember({ connector: true }),
+        });
       } else {
-        // Rich text box
+        const isShape = el.type === 'shape';
+        const geometry = (el.geometry && Object.hasOwn(pptx.ShapeType, el.geometry) ? el.geometry : SHAPE_GEOMETRIES[el.shapeType]) || 'rect';
+        const paragraphs = saveableParagraphs(el);
         const hasFill = st.fill && st.fill !== 'transparent';
-        const hasStroke = st.stroke && st.stroke !== 'transparent' && Number(st.strokeWidth || 0) > 0;
-        slide.addText(String(el.text ?? ''), {
-          x,
-          y,
-          w,
-          h,
-          rotate: Number(el.rotate || 0),
-          fill: hasFill ? { color: stripHash(st.fill) } : undefined,
-          line: hasStroke ? { color: stripHash(st.stroke), width: Number(st.strokeWidth || 1) } : undefined,
-          color: stripHash(st.color, isDarkHex(sData.background) ? 'F8FAFC' : '0F172A'),
-          fontSize: Math.max(8, Math.round((Number(st.fontSize) || 20) * 0.75)),
+        const hasStroke = st.stroke && st.stroke !== 'transparent' && Number(st.strokeWidth ?? (isShape ? 1 : 0)) > 0;
+        const style = {
+          color: stripHash(st.color, !isShape && isDarkHex(sData.background) ? 'F8FAFC' : '0F172A'),
+          fontSize: Math.max(8, Math.round((Number(st.fontSize) || (isShape ? 18 : 20)) * 0.75)),
+          fontFace: st.fontFamily?.split(',')[0].trim() || undefined,
           bold: !!st.bold,
           italic: !!st.italic,
-          align: st.align || 'left',
-          valign: 'top',
-          margin: 6,
-        });
+          align: st.align || (isShape ? 'center' : 'left'),
+        };
+        const options = {
+          x, y, w, h,
+          rotate: Number(el.rotate || 0),
+          fill: hasFill ? { color: stripHash(st.fill) } : undefined,
+          line: hasStroke ? { color: stripHash(st.stroke), width: Number(st.strokeWidth || (isShape ? 1.5 : 1)) } :
+            geometry === 'line' ? { type: 'none' } : undefined,
+          rectRadius: el.shapeType === 'roundRect' ? 0.12 : undefined,
+        };
+        if (isShape && !paragraphs && !String(el.text ?? '').trim()) {
+          slide.addShape(geometry, options);
+        } else {
+          slide.addText(paragraphs ? '' : String(el.text ?? ''), {
+            ...options, ...style,
+            ...(isShape ? { shape: geometry, valign: 'middle' } : { valign: 'top', margin: 6 }),
+            ...(paragraphs ? { objectName: remember({ paragraphs, style }) } : {}),
+          });
+        }
       }
     }
 
@@ -603,7 +857,7 @@ export async function buildPptxBuffer(deck) {
   }
 
   const out = await pptx.write({ outputType: 'nodebuffer' });
-  return Buffer.from(out);
+  return writeRichSlideParts(Buffer.from(out), customShapes);
 }
 
 export async function writePptxDeck(filePath, deck) {
@@ -628,6 +882,7 @@ export async function applyAiPptxEdits({
   replaceAllSlides = null,
   addSlides = [],
   updateSlides = [],
+  duplicateSlideIndices = [],
   deleteSlideIndices = [],
   reorderSlides = null,
 }) {
@@ -659,8 +914,17 @@ export async function applyAiPptxEdits({
     deck = structuredClone(current.deck);
   }
 
+  let duplicateSources;
+  const findDuplicateSources = () => duplicateSlideIndices.map((slideIndex) => {
+    const index = Number(slideIndex);
+    if (!Number.isSafeInteger(index) || index < 1 || index > deck.slides.length) {
+      throw new Error(`Slide to duplicate ${slideIndex} is out of range (1..${deck.slides.length})`);
+    }
+    return deck.slides[index - 1];
+  });
   if (Array.isArray(replaceAllSlides)) {
     deck.slides = replaceAllSlides.map((spec, idx) => materializeSlideSpec(spec, idx + 1));
+    duplicateSources = findDuplicateSources();
   } else {
     // 1. Update existing slides (1-based slideIndex)
     for (const patch of updateSlides) {
@@ -683,14 +947,25 @@ export async function applyAiPptxEdits({
         for (const ep of patch.patchElements) {
           const found = target.elements.find((e) => e.id === ep.id);
           if (found) {
-            if (ep.text !== undefined) found.text = String(ep.text);
+            if (Array.isArray(ep.paragraphs)) {
+              found.paragraphs = normalizeParagraphs(ep.paragraphs);
+              found.text = ep.text === undefined ? legacyParagraphText(found.paragraphs) : String(ep.text);
+            } else if (ep.text !== undefined) {
+              found.text = String(ep.text);
+              delete found.paragraphs;
+            }
             if (ep.x !== undefined) found.x = Number(ep.x);
             if (ep.y !== undefined) found.y = Number(ep.y);
             if (ep.w !== undefined) found.w = Number(ep.w);
             if (ep.h !== undefined) found.h = Number(ep.h);
             if (ep.rotate !== undefined) found.rotate = Number(ep.rotate);
             if (ep.rows !== undefined) found.rows = ep.rows;
-            if (ep.style) found.style = { ...(found.style || {}), ...ep.style };
+            if (ep.shapeType !== undefined) delete found.geometry;
+            if (ep.type !== undefined && ep.type !== found.type) delete found.connector;
+            for (const field of ['type', 'shapeType', 'geometry', 'connector', 'flipH', 'flipV', 'src']) {
+              if (ep[field] !== undefined) found[field] = ep[field];
+            }
+            if (ep.style) updateElementStyle(found, ep.style);
           } else {
             target.elements.push(normalizeSlideElement(ep, idx + 1, target.elements.length + 1, target.background));
           }
@@ -698,6 +973,7 @@ export async function applyAiPptxEdits({
       }
     }
 
+    duplicateSources = findDuplicateSources();
     // 2. Delete slides (descending so indices stay valid)
     const delSorted = [...new Set(deleteSlideIndices.map(Number))].filter((n) => n >= 1).sort((a, b) => b - a);
     for (const sNum of delSorted) {
@@ -714,10 +990,17 @@ export async function applyAiPptxEdits({
       }
     }
 
-    // 4. Optional reorder (array of 1-based indices)
-    if (Array.isArray(reorderSlides) && reorderSlides.length === deck.slides.length) {
-      deck.slides = reorderSlides.map((oneBased) => deck.slides[oneBased - 1]).filter(Boolean);
-    }
+  }
+
+  const tails = new Map();
+  for (const source of duplicateSources) {
+    const index = deck.slides.indexOf(tails.get(source) || source);
+    const copy = structuredClone(source);
+    deck.slides.splice(index < 0 ? deck.slides.length : index + 1, 0, copy);
+    tails.set(source, copy);
+  }
+  if (!Array.isArray(replaceAllSlides) && Array.isArray(reorderSlides) && reorderSlides.length === deck.slides.length) {
+    deck.slides = reorderSlides.map((oneBased) => deck.slides[oneBased - 1]).filter(Boolean);
   }
 
   if (deck.slides.length === 0) {
@@ -914,6 +1197,8 @@ function materializeSlideSpec(spec, slideNum) {
 
 function normalizeSlideElement(el, slideNum, seq, bg) {
   const dark = isDarkHex(bg);
+  const connector = el.connector || el.type === 'connector';
+  const paragraphs = Array.isArray(el.paragraphs) ? normalizeParagraphs(el.paragraphs) : undefined;
   return {
     id: el.id || `el-${slideNum}-${seq}`,
     type: el.type || (el.rows ? 'table' : el.src ? 'image' : el.shapeType ? 'shape' : 'text'),
@@ -923,19 +1208,25 @@ function normalizeSlideElement(el, slideNum, seq, bg) {
     w: Number(el.w ?? 320),
     h: Number(el.h ?? 80),
     rotate: Number(el.rotate ?? 0),
-    text: el.text !== undefined ? String(el.text) : '',
+    text: el.text !== undefined ? String(el.text) : paragraphs ? legacyParagraphText(paragraphs) : '',
+    ...(paragraphs ? { paragraphs } : {}),
+    ...(connector ? { connector: true, flipH: !!el.flipH, flipV: !!el.flipV } : {}),
+    ...(el.geometry ? { geometry: el.geometry } : {}),
     src: el.src || undefined,
     rows: el.rows || undefined,
     style: {
       fill: el.style?.fill ?? (el.type === 'shape' ? '#E0F2FE' : 'transparent'),
-      stroke: el.style?.stroke ?? (el.type === 'shape' ? '#38BDF8' : 'transparent'),
-      strokeWidth: Number(el.style?.strokeWidth ?? (el.type === 'shape' ? 2 : 0)),
+      stroke: el.style?.stroke ?? (el.type === 'shape' || connector ? '#38BDF8' : 'transparent'),
+      strokeWidth: Number(el.style?.strokeWidth ?? (el.type === 'shape' || connector ? 2 : 0)),
       color: el.style?.color ?? (dark ? '#F8FAFC' : '#0F172A'),
       fontSize: Number(el.style?.fontSize ?? 20),
       bold: !!el.style?.bold,
       italic: !!el.style?.italic,
       align: el.style?.align || 'left',
       borderRadius: Number(el.style?.borderRadius ?? 0),
+      ...(el.style?.fontFamily ? { fontFamily: el.style.fontFamily } : {}),
+      ...(el.style?.beginArrowType ? { beginArrowType: el.style.beginArrowType } : {}),
+      ...(el.style?.endArrowType ? { endArrowType: el.style.endArrowType } : {}),
     },
   };
 }
